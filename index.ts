@@ -106,8 +106,19 @@ interface WebServer {
 }
 // Trust surface consumed from the composition's connection service; the
 // browser-side connection package owns the full type.
+interface ConnectionTrustRequest {
+  headers: IncomingMessage['headers'];
+  signal?: AbortSignal | undefined;
+  socket?: { readonly destroyed: boolean } | undefined;
+  method?: string | undefined;
+  url?: string | undefined;
+}
+type PeerAdmission = { readonly peer: unknown } | { readonly rejection: 401 | 403 | 503 };
 interface Connection {
-  requestRejection(request: { headers: IncomingMessage['headers'] }): 401 | 403 | undefined;
+  // DSH 0.4 removed requestRejection; admit(request) is its replacement.
+  admit?(request: ConnectionTrustRequest): PeerAdmission;
+  // Older DSH compositions still hand out this synchronous rejection.
+  requestRejection?(request: { headers: IncomingMessage['headers'] }): 401 | 403 | undefined;
 }
 // The PTC seam this plugin hosts itself: the model writes a program and the
 // runtime executes it against one binding namespace. Only the parts used here
@@ -165,6 +176,9 @@ interface HostContext {
   tools: Tools;
   settings: SettingsForms;
   effect(fn: () => void | (() => void)): void;
+  // Cordis has this on the runtime context; test doubles do not. Used only
+  // to obtain a child context that may read connection:authentication.
+  inject?(deps: string[], callback: (ctx: HostContext) => void): unknown;
 }
 
 // The settings service the host projects from the exported Config schema:
@@ -1578,14 +1592,43 @@ export function apply(ctx: HostContext, config?: Partial<Config>): void {
   // can apply before the composition registers its connection service, and a
   // captured undefined would refuse every route for the life of the instance
   // (the panel then shows "unauthorized" on every upload).
+  // DSH 0.4's connection.admit() reads the connection:authentication service
+  // through the calling context. A context may only read services it
+  // declared, so use a child context that injects it; older compositions
+  // have no such service and keep using requestRejection() below.
+  let connectionContext: HostContext = ctx;
+  if (typeof ctx.inject === 'function') {
+    const bindConnectionContext = (actx: HostContext): void => {
+      connectionContext = actx;
+    };
+    ctx.inject(['connection:authentication'], bindConnectionContext);
+    ctx.inject(['connection.authentication'], (actx) => {
+      if (connectionContext === ctx) bindConnectionContext(actx);
+    });
+  }
+
   const rejectUnauthenticated = (req: IncomingMessage, res: ServerResponse): boolean => {
-    const connection = ctx.get('connection');
+    const connection = connectionContext.get('connection');
     if (!connection) {
       console.error('[dsh-media-converter] connection service missing: refusing request');
       json(res, 503, errorPayload('连接信任服务不可用：插件拿不到 connection 服务，请重启 DSH 后再试'));
       return true;
     }
-    const rejection = connection.requestRejection(req);
+    let rejection: 401 | 403 | 503 | undefined;
+    if (typeof connection.admit === 'function') {
+      // DSH 0.4+: returns the admitted Peer, or the status to answer with.
+      const admission = connection.admit(req);
+      rejection = 'rejection' in admission ? admission.rejection : undefined;
+    } else if (typeof connection.requestRejection === 'function') {
+      // DSH < 0.4 kept this method; a composition with neither API fails closed.
+      rejection = connection.requestRejection(req);
+    } else {
+      console.error(
+        '[dsh-media-converter] connection service has neither admit() nor requestRejection(): refusing request',
+      );
+      json(res, 503, errorPayload('连接信任服务不可用：connection 服务版本不兼容，请升级插件或 DSH 后重试'));
+      return true;
+    }
     if (rejection === undefined) return false;
     // The next line is the quickest way to tell a missing service apart from a
     // real auth failure: host/origin/cookie presence are enough to diagnose.

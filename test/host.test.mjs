@@ -3188,6 +3188,135 @@ await lateRes.done;
 assert.equal(lateRes.status, 200, Buffer.concat(lateRes.chunks).toString('utf8'));
 lateCleanups.forEach((dispose) => dispose());
 
+// DSH 0.4 removed connection.requestRejection; its connection service exposes
+// admit() instead: the admitted peer, or the rejection status to answer with.
+const admitConnection = {
+  admit: (request) => {
+    if (request.headers.origin && request.headers.origin !== 'http://127.0.0.1:65533') return { rejection: 403 };
+    return request.headers.cookie === AUTH_COOKIE ? { peer: { id: 'test-peer' } } : { rejection: 401 };
+  },
+};
+const admitRoutes = new Map();
+const admitCleanups = [];
+apply(
+  {
+    get: (key) =>
+      key === 'webServer'
+        ? {
+            getOrigin: () => 'http://127.0.0.1:65533',
+            register: (route) => {
+              admitRoutes.set(route.path, route.handler);
+              return () => admitRoutes.delete(route.path);
+            },
+          }
+        : key === 'connection'
+          ? admitConnection
+          : undefined,
+    tools: { register: () => () => {} },
+    settings: { configure: () => () => {}, update: async () => {} },
+    effect: (fn) => admitCleanups.push(fn()),
+  },
+  { outputDir: outDir },
+);
+const admitRes = makeRes();
+await admitRoutes.get('/api/media-convert/status')(fakeReq({ url: '/api/media-convert/status' }), admitRes);
+await admitRes.done;
+assert.equal(admitRes.status, 200, Buffer.concat(admitRes.chunks).toString('utf8'));
+const admitUnauthenticated = makeRes();
+await admitRoutes.get('/api/media-convert/status')(
+  fakeReq({ url: '/api/media-convert/status', auth: false }),
+  admitUnauthenticated,
+);
+await admitUnauthenticated.done;
+assert.equal(admitUnauthenticated.status, 401, Buffer.concat(admitUnauthenticated.chunks).toString('utf8'));
+const admitForeignOrigin = makeRes();
+await admitRoutes.get('/api/media-convert/status')(
+  fakeReq({ url: '/api/media-convert/status', origin: 'http://evil.example' }),
+  admitForeignOrigin,
+);
+await admitForeignOrigin.done;
+assert.equal(admitForeignOrigin.status, 403, Buffer.concat(admitForeignOrigin.chunks).toString('utf8'));
+admitCleanups.forEach((dispose) => dispose());
+
+// DSH 0.4's connection.admit() reads connection:authentication through the
+// calling context. A context that did not inject that service throws
+// `cannot get property "connection:authentication" without inject`, so the
+// plugin must look connection up on a child context that declares it.
+const scopedAdmitRoutes = new Map();
+const scopedCleanups = [];
+const injectDepsCalls = [];
+const unboundAdmitConnection = {
+  admit: () => {
+    throw new Error('cannot get property "connection:authentication" without inject');
+  },
+};
+const boundAdmitConnection = {
+  admit: (request) => (request.headers.cookie === AUTH_COOKIE ? { peer: { id: 'test-peer' } } : { rejection: 401 }),
+};
+apply(
+  {
+    get: (key) =>
+      key === 'webServer'
+        ? {
+            getOrigin: () => 'http://127.0.0.1:65533',
+            register: (route) => {
+              scopedAdmitRoutes.set(route.path, route.handler);
+              return () => scopedAdmitRoutes.delete(route.path);
+            },
+          }
+        : key === 'connection'
+          ? unboundAdmitConnection
+          : undefined,
+    inject: (deps, callback) => {
+      injectDepsCalls.push(deps.join(','));
+      if (deps.includes('connection:authentication')) {
+        callback({
+          get: (key) => (key === 'connection' ? boundAdmitConnection : undefined),
+        });
+      }
+    },
+    tools: { register: () => () => {} },
+    settings: { configure: () => () => {}, update: async () => {} },
+    effect: (fn) => scopedCleanups.push(fn()),
+  },
+  { outputDir: outDir },
+);
+assert.ok(injectDepsCalls.includes('connection:authentication'));
+const scopedAdmitRes = makeRes();
+await scopedAdmitRoutes.get('/api/media-convert/status')(fakeReq({ url: '/api/media-convert/status' }), scopedAdmitRes);
+await scopedAdmitRes.done;
+assert.equal(scopedAdmitRes.status, 200, Buffer.concat(scopedAdmitRes.chunks).toString('utf8'));
+scopedCleanups.forEach((dispose) => dispose());
+
+// A connection service with neither API is a version mismatch, not a trusted caller.
+const noApiRoutes = new Map();
+const noApiCleanups = [];
+apply(
+  {
+    get: (key) =>
+      key === 'webServer'
+        ? {
+            getOrigin: () => 'http://127.0.0.1:65533',
+            register: (route) => {
+              noApiRoutes.set(route.path, route.handler);
+              return () => noApiRoutes.delete(route.path);
+            },
+          }
+        : key === 'connection'
+          ? {}
+          : undefined,
+    tools: { register: () => () => {} },
+    settings: { configure: () => () => {}, update: async () => {} },
+    effect: (fn) => noApiCleanups.push(fn()),
+  },
+  { outputDir: outDir },
+);
+const noApiRes = makeRes();
+await noApiRoutes.get('/api/media-convert/status')(fakeReq({ url: '/api/media-convert/status' }), noApiRes);
+await noApiRes.done;
+assert.equal(noApiRes.status, 503, Buffer.concat(noApiRes.chunks).toString('utf8'));
+noApiCleanups.forEach((dispose) => dispose());
+
 // --- the upload cap ---------------------------------------------------------
 // A body over the cap is refused instead of filling the disk.
 const capRoutes = new Map();
